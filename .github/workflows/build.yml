@@ -1,4 +1,4 @@
-name: Build APK
+name: Build
 
 on:
   push:
@@ -6,12 +6,14 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version name for a Play release, e.g. 1.0 (creates tag v<version> and a GitHub Release)"
+        required: false
 
 jobs:
-  build:
+  debug:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -20,19 +22,62 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
       # ubuntu-latest ships the Android SDK with ANDROID_HOME set; AGP fetches any missing platform.
-      - name: Build debug APK
-        run: ./gradlew --no-daemon assembleDebug
+      # assembleRelease (unsigned here) checks R8 shrinking and Play's lint checks on every push.
+      - name: Build debug APK and unsigned release
+        run: ./gradlew --no-daemon assembleDebug assembleRelease
       - uses: actions/upload-artifact@v5
         with:
           name: bt-keyboard-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-      # Pushing a tag like v1.0 publishes a GitHub Release with the APK attached.
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  # Signed Play Store build. Needs repository secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD,
+  # KEY_ALIAS and KEY_PASSWORD (see README "Play Store release").
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Decode upload keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 is not set. See README, 'Play Store release'."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+      - name: Build signed AAB and APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          NAME="${VERSION#v}"
+          # run_number only grows, so every release gets a higher Play versionCode.
+          ./gradlew --no-daemon bundleRelease assembleRelease \
+            -PversionName="$NAME" -PversionCode="${{ github.run_number }}"
+          mkdir dist
+          cp app/build/outputs/bundle/release/app-release.aab "dist/bt-keyboard-$NAME.aab"
+          cp app/build/outputs/apk/release/app-release.apk "dist/bt-keyboard-$NAME.apk"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bt-keyboard-release
+          path: dist/
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk "bt-keyboard-${GITHUB_REF_NAME}.apk"
-          gh release create "$GITHUB_REF_NAME" "bt-keyboard-${GITHUB_REF_NAME}.apk" \
-            --title "BT Keyboard ${GITHUB_REF_NAME}" \
-            --notes "Debug-signed APK for sideloading (Android 9+). Enable 'Install unknown apps' for your browser or file manager, then open the APK."
+          gh release create "v$NAME" dist/* --target "$GITHUB_SHA" \
+            --title "BT Keyboard $NAME" \
+            --notes "Upload the .aab to Google Play Console. The .apk is the same build, signed with the upload key, for sideloading."
